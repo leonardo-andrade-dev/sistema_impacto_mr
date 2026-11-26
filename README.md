@@ -10,15 +10,16 @@ planilha de Cultura.
    - Abra `dist\Cultura_Epimed.exe`, depois que o executável tiver sido gerado.
 2. O sistema cria as pastas de trabalho que ainda não existem, sem apagar
    arquivos existentes.
-3. Clique em **Conversões** e escolha **Word para Excel**,
-   **Excel (xls) para Excel** ou **CSV para Excel**. O fluxo de **PDF para
-   Excel** está em construção.
+3. Clique em **Conversões**, escolha **Word para Excel**,
+   **Excel (xls) para Excel**, **PDF para Excel** ou **CSV para Excel** na
+   janela que será aberta e confirme a conversão. A conversão de PDF reconhece
+   formulários de consumo de antimicrobianos com texto selecionável.
 4. Selecione um ou mais arquivos do formato escolhido. O processamento começa
    automaticamente assim que você confirmar a seleção no botão **Abrir**. O
    seletor permite visualizar arquivos Word (`.docx`), Excel (`.xlsx`),
    Excel (xls), PDF e CSV. Word e CSV são salvos em uma subpasta `xlsx`; Excel
-   (xls) é salvo na pasta dos arquivos selecionados. PDF ainda não pode ser
-   processado.
+   (xls) é salvo na pasta dos arquivos selecionados. PDFs convertidos são
+   salvos em uma subpasta `xlsx`.
 5. Clique em **Gerar Base Final**:
    - Selecione um ou mais arquivos Excel (`.xlsx`) de Cultura.
    - Escolha o campo A da Cultura.
@@ -83,7 +84,11 @@ Saida\                Base final gerada pelo sistema
   quando pelo menos dois outros meses têm os mesmos cabeçalhos na mesma ordem
   e a mesma quantidade de colunas. Caso contrário, interrompe o fluxo e pede
   a correção ou reconversão do arquivo, sem arriscar associar campos errados.
-- A conversão PDF para Excel ainda não está disponível.
+- A conversão de PDF reconhece formulários de consumo de antimicrobianos com
+  texto selecionável. PDFs escaneados ou de outros formatos não são
+  convertidos automaticamente. A apresentação é preenchida como
+  `Não informada`, pois não consta no formulário; o consumo em gramas é
+  incluído na coluna `Descrição`.
 - A coluna A escolhida precisa existir nos arquivos e abas de Cultura. A coluna
   B escolhida precisa existir nos arquivos e abas Epimed correspondentes.
 - Cada mês/aba de Cultura precisa ter um arquivo ou uma aba Epimed correspondente

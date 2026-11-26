@@ -24,6 +24,20 @@ FILE_TYPE_LABELS = {
     "xlsx": "Excel"
 }
 
+CONVERSION_OPTIONS = (
+    ("docx", "Word para Excel", "DOCX para XLSX"),
+    ("xls", "Excel (xls) para Excel", "XLS para XLSX"),
+    ("pdf", "PDF para Excel", "PDF para XLSX"),
+    ("csv", "CSV para Excel", "CSV para XLSX")
+)
+
+CONVERSION_SOURCE_LABELS = {
+    "docx": "Word (docx)",
+    "xls": "Excel (xls)",
+    "pdf": "PDF",
+    "csv": "CSV"
+}
+
 
 class MainWindow:
 
@@ -293,32 +307,11 @@ class MainWindow:
         # Botões
         # -------------------------
 
-        self.btn_convert = ttk.Menubutton(
+        self.btn_convert = ttk.Button(
             container,
-            text="Conversões"
+            text="Conversões",
+            command=self.open_conversion_dialog
         )
-
-        self.conversion_menu = tk.Menu(
-            self.btn_convert,
-            tearoff=False
-        )
-        self.conversion_menu.add_command(
-            label="Word para Excel",
-            command=lambda: self.choose_conversion("docx")
-        )
-        self.conversion_menu.add_command(
-            label="Excel (xls) para Excel",
-            command=lambda: self.choose_conversion("xls")
-        )
-        self.conversion_menu.add_command(
-            label="PDF para Excel",
-            command=lambda: self.choose_conversion("pdf")
-        )
-        self.conversion_menu.add_command(
-            label="CSV para Excel",
-            command=lambda: self.choose_conversion("csv")
-        )
-        self.btn_convert["menu"] = self.conversion_menu
 
         self.btn_convert.pack(
             fill="x",
@@ -399,6 +392,112 @@ class MainWindow:
             fill="both",
             expand=True
         )
+
+    def open_conversion_dialog(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Conversões")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.configure(background="#F6F8FC")
+
+        header = tk.Frame(
+            dialog,
+            background="#403A8D",
+            padx=24,
+            pady=18
+        )
+        header.pack(fill="x")
+
+        tk.Label(
+            header,
+            text="Escolha uma conversão",
+            font=("Segoe UI", 16, "bold"),
+            foreground="white",
+            background="#403A8D"
+        ).pack(anchor="w")
+        tk.Label(
+            header,
+            text="Selecione o formato dos arquivos de origem.",
+            font=("Segoe UI", 10),
+            foreground="#E9E7FF",
+            background="#403A8D"
+        ).pack(anchor="w", pady=(4, 0))
+
+        options = tk.Frame(
+            dialog,
+            background="#F6F8FC",
+            padx=20,
+            pady=18
+        )
+        options.pack(fill="both", expand=True)
+        options.grid_columnconfigure(0, weight=1)
+        options.grid_columnconfigure(1, weight=1)
+
+        for index, (file_type, label, formats) in enumerate(
+            CONVERSION_OPTIONS
+        ):
+            button = tk.Button(
+                options,
+                text=f"{label}\n{formats}",
+                command=lambda selected_type=file_type: (
+                    self._confirm_conversion(selected_type, dialog)
+                ),
+                font=("Segoe UI", 10, "bold"),
+                foreground="#302D62",
+                background="white",
+                activeforeground="#302D62",
+                activebackground="#EAE8FA",
+                relief="flat",
+                borderwidth=0,
+                cursor="hand2",
+                width=27,
+                height=3,
+                justify="left",
+                anchor="w",
+                padx=16
+            )
+            button.grid(
+                row=index // 2,
+                column=index % 2,
+                sticky="nsew",
+                padx=6,
+                pady=6
+            )
+
+        ttk.Button(
+            dialog,
+            text="Cancelar",
+            command=dialog.destroy
+        ).pack(pady=(0, 16))
+
+        dialog.update_idletasks()
+        dialog_x = self.root.winfo_rootx() + (
+            self.root.winfo_width() - dialog.winfo_width()
+        ) // 2
+        dialog_y = self.root.winfo_rooty() + (
+            self.root.winfo_height() - dialog.winfo_height()
+        ) // 2
+        dialog.geometry(
+            f"+{max(0, dialog_x)}+{max(0, dialog_y)}"
+        )
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
+
+    def _confirm_conversion(self, file_type, dialog):
+        dialog.grab_release()
+        dialog.destroy()
+
+        source_label = CONVERSION_SOURCE_LABELS[file_type]
+        confirmed = messagebox.askyesno(
+            "Confirmar conversão",
+            (
+                "Você realmente deseja converter os arquivos de "
+                f"{source_label} para Excel (xlsx)?"
+            ),
+            parent=self.root
+        )
+        if confirmed:
+            self.choose_conversion(file_type)
 
     # ==================================
     # LOG
@@ -569,14 +668,6 @@ class MainWindow:
             f"na pasta {self.selected_source_folder}."
         )
 
-        if self.selected_conversion_type == "pdf":
-            messagebox.showinfo(
-                "Fluxo em construção",
-                "Os arquivos PDF foram selecionados, mas a conversão para "
-                "Excel ainda está em construção."
-            )
-            return
-
         self.convert_files()
 
     # ==================================
@@ -584,15 +675,6 @@ class MainWindow:
     # ==================================
 
     def convert_files(self):
-
-        if (
-            self.selected_conversion_type == "pdf"
-        ):
-            messagebox.showinfo(
-                "Fluxo em construção",
-                "A conversão de PDF para Excel ainda está em construção."
-            )
-            return
 
         if (
             not self.selected_source_folder

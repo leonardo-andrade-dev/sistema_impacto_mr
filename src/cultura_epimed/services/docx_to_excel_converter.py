@@ -5,8 +5,15 @@ import zipfile
 import pandas as pd
 from docx import Document
 
+from cultura_epimed.services.pdf_to_excel_converter import (
+    PdfToExcelConverter
+)
+
 
 class DocxToExcelConverter:
+
+    def __init__(self):
+        self.pdf_converter = PdfToExcelConverter()
 
     def convert(
         self,
@@ -19,14 +26,10 @@ class DocxToExcelConverter:
 
         file_type = file_type.lower().lstrip(".")
 
-        if file_type == "pdf":
-            raise ValueError(
-                "A conversão de PDF para XLSX ainda está em construção."
-            )
-
         converters = {
             "docx": self._convert_docx_file,
             "xls": self._convert_xls_file,
+            "pdf": self._convert_pdf_file,
             "csv": self._convert_csv_file
         }
 
@@ -334,6 +337,16 @@ class DocxToExcelConverter:
         self._write_excel(
             df,
             csv_file,
+            destination_folder
+        )
+
+    def _convert_pdf_file(
+        self,
+        pdf_file: Path,
+        destination_folder: Path
+    ):
+        self.pdf_converter.convert(
+            pdf_file,
             destination_folder
         )
 
