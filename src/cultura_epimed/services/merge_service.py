@@ -1,15 +1,33 @@
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
+import json
 from pathlib import Path
 import re
 from unidecode import unidecode
 import pandas as pd
+from rapidfuzz import fuzz, process
 
 from cultura_epimed.domain.execution_log import ExecutionLog
 from cultura_epimed.domain.name_normalizer import NameNormalizer
 
 
+@dataclass(frozen=True)
+class LinkageCandidate:
+    group_index: int
+    group_name: str
+    epimed_key: str
+    cultura_key: str
+    epimed_name: str
+    cultura_name: str
+    score: float
+    additional_values: tuple[tuple[str, str, str, str], ...] = ()
+
+
 class MergeService:
+
+    LINKAGE_MINIMUM_SCORE = 80
+    LINKAGE_CANDIDATES_PER_PATIENT = 3
 
     MESES = [
         "JANEIRO",
@@ -53,7 +71,7 @@ class MergeService:
 
     @staticmethod
     def get_output_filename() -> str:
-        return f"Cultura_Epimed_{date.today():%d_%m_%Y}.xlsx"
+        return f"Cruzamento_Bases_{date.today():%d_%m_%Y}.xlsx"
 
     def _find_cultura_file(
         self,
@@ -67,7 +85,7 @@ class MergeService:
         if not arquivos:
 
             raise Exception(
-                "Nenhum arquivo XLSX encontrado na pasta Culturas."
+                "Nenhum arquivo XLSX encontrado na pasta da Base A."
             )
 
         return arquivos[0]
@@ -86,13 +104,55 @@ class MergeService:
             files,
             progress_callback=progress_callback
         )
+        self._validate_patient_column_headers(frames)
         columns = self._common_columns(frames)
         if not columns:
             raise ValueError(
-                "As planilhas de Cultura não têm colunas com cabeçalhos "
-                "idênticos em comum."
+                "Para cruzar os dados, as planilhas precisam estar "
+                "padronizadas. Revise o cabeçalho, principalmente o nome "
+                "do campo identificador, que é usado no cruzamento "
+                "das bases."
             )
         return columns
+
+    def _validate_patient_column_headers(
+        self,
+        frames
+    ):
+        patient_headers_by_source = [
+            (
+                source,
+                [
+                    column
+                    for column in self._named_columns(df)
+                    if self._is_patient_column(column)
+                ]
+            )
+            for source, df in frames
+        ]
+        if not any(
+            headers
+            for _, headers in patient_headers_by_source
+        ):
+            return
+
+        common_headers = set(patient_headers_by_source[0][1])
+        for _, headers in patient_headers_by_source[1:]:
+            common_headers.intersection_update(headers)
+        if common_headers:
+            return
+
+        header_details = "; ".join(
+            f"{source}: {', '.join(headers) or 'não identificada'}"
+            for source, headers in patient_headers_by_source
+        )
+        raise ValueError(
+            "Para cruzar os dados, as planilhas precisam estar "
+            "padronizadas. Revise o cabeçalho, principalmente o nome "
+            "do campo identificador, que é usado no cruzamento "
+            "das bases. "
+            f"Cabeçalhos identificadores encontrados: {header_details}."
+        )
 
     def _read_cultura_frames(
         self,
@@ -115,7 +175,7 @@ class MergeService:
 
         if not frames:
             raise ValueError(
-                "Não encontrei abas processáveis nas planilhas de Cultura."
+                "Não encontrei abas processáveis nas planilhas da Base A."
             )
 
         return frames
@@ -137,6 +197,20 @@ class MergeService:
                         workbook,
                         sheet_name
                     )
+                    unnamed_columns = [
+                        str(column).strip()
+                        for column in df.columns
+                        if str(column).strip().casefold().startswith(
+                            "unnamed"
+                        )
+                    ]
+                    if unnamed_columns:
+                        raise ValueError(
+                            "O cabeçalho está sem título, por favor "
+                            "realize a correção manualmente. "
+                            f"Arquivo '{cultura_file.name}', "
+                            f"aba '{sheet_name}'."
+                        )
                     sheets.append(
                         (
                             sheet_name,
@@ -145,13 +219,13 @@ class MergeService:
                     )
         except Exception as ex:
             raise ValueError(
-                f"Não foi possível ler a planilha de Cultura "
+                f"Não foi possível ler a planilha da Base A "
                 f"'{cultura_file.name}': {ex}"
             ) from ex
 
         if not sheets:
             raise ValueError(
-                f"Não encontrei abas processáveis na planilha de Cultura "
+                f"Não encontrei abas processáveis na planilha da Base A "
                 f"'{cultura_file.name}'."
             )
 
@@ -167,6 +241,13 @@ class MergeService:
             sheet_name=sheet_name,
             header=0
         )
+        worksheet = (
+            workbook.book[sheet_name]
+            if isinstance(sheet_name, str)
+            else workbook.book.worksheets[sheet_name]
+        )
+        if worksheet.max_row is None or worksheet.max_row < 2:
+            return first_row_header
         second_row_header = pd.read_excel(
             workbook,
             sheet_name=sheet_name,
@@ -265,6 +346,22 @@ class MergeService:
             and not str(column).strip().lower().startswith("unnamed")
         ]
 
+    @staticmethod
+    def _is_patient_column(
+        column: str
+    ) -> bool:
+        normalized = " ".join(
+            re.sub(
+                r"[^A-Z0-9]+",
+                " ",
+                unidecode(str(column)).upper()
+            ).split()
+        )
+        return (
+            "PACIENTE" in normalized.split()
+            or normalized == "DIP MASCULINA"
+        )
+
     def _is_export_sheet(
         self,
         sheet_name: str
@@ -281,6 +378,7 @@ class MergeService:
         cultura_columns = None
         epimed_columns = None
         epimed_schemas = []
+        epimed_schema_sources = []
         headerless_sources = []
         matched_epimed_sources = set()
         missing_epimed_references = []
@@ -298,6 +396,7 @@ class MergeService:
             }
         )
         processed_epimed_files = set()
+        cultura_sources = []
 
         for cultura_file in cultura_files:
             cultura_sheets = self._read_cultura_sheets(cultura_file)
@@ -319,95 +418,166 @@ class MergeService:
                     if self._extract_month(sheet_name)
                     else cultura_file.stem
                 )
+                cultura_sources.append(
+                    (reference_name, df_cultura)
+                )
+
+        if not cultura_columns:
+            raise ValueError(
+                "As planilhas da Base A não têm colunas comuns para "
+                "selecionar. Confira os cabeçalhos de todas as abas."
+            )
+
+        consolidated_epimed_source = (
+            self._get_consolidated_epimed_source(
+                [
+                    reference_name
+                    for reference_name, _ in cultura_sources
+                ],
+                epimed_files
+            )
+        )
+
+        for reference_name, _ in cultura_sources:
+            if consolidated_epimed_source is not None:
+                epimed_file, epimed_sheet = consolidated_epimed_source
+            else:
                 epimed_file, epimed_sheet = self._find_epimed_source(
                     epimed_xlsx_folder,
                     reference_name,
                     epimed_files
                 )
-                if epimed_file is None:
-                    if epimed_files is not None:
-                        missing_epimed_references.append(reference_name)
-                    continue
+            if epimed_file is None:
+                if epimed_files is not None:
+                    missing_epimed_references.append(reference_name)
+                continue
 
-                source_key = (epimed_file, epimed_sheet or 0)
-                if source_key in matched_epimed_sources:
-                    continue
-                matched_epimed_sources.add(source_key)
+            source_key = (epimed_file, epimed_sheet or 0)
+            if source_key in matched_epimed_sources:
+                continue
+            matched_epimed_sources.add(source_key)
 
-                try:
-                    df_epimed = self._read_epimed_sheet(
+            try:
+                df_epimed = self._read_epimed_sheet(
+                    epimed_file,
+                    epimed_sheet
+                )
+            except Exception as ex:
+                raise ValueError(
+                    f"Não foi possível ler os dados da Base B "
+                    f"'{epimed_file.name}': {ex}"
+                ) from ex
+
+            resolved_epimed_file = epimed_file.resolve()
+            if resolved_epimed_file not in processed_epimed_files:
+                processed_epimed_files.add(resolved_epimed_file)
+                if progress_callback is not None and total_epimed_files:
+                    progress_callback(
+                        round(
+                            len(processed_epimed_files)
+                            * 90
+                            / total_epimed_files
+                        )
+                    )
+
+            if self._header_looks_like_data(df_epimed):
+                headerless_sources.append(
+                    (
+                        source_key,
                         epimed_file,
-                        epimed_sheet
+                        epimed_sheet,
+                        df_epimed
                     )
-                except Exception as ex:
-                    raise ValueError(
-                        f"Não foi possível ler os dados Epimed de "
-                        f"'{epimed_file.name}': {ex}"
-                    ) from ex
+                )
+                continue
 
-                resolved_epimed_file = epimed_file.resolve()
-                if resolved_epimed_file not in processed_epimed_files:
-                    processed_epimed_files.add(resolved_epimed_file)
-                    if progress_callback is not None and total_epimed_files:
-                        progress_callback(
-                            round(
-                                len(processed_epimed_files)
-                                * 90
-                                / total_epimed_files
-                            )
-                        )
-
-                if self._header_looks_like_data(df_epimed):
-                    headerless_sources.append(
-                        (
-                            source_key,
-                            epimed_file,
-                            epimed_sheet,
-                            df_epimed
-                        )
-                    )
-                    continue
-
-                columns = self._named_columns(df_epimed)
-                epimed_schemas.append(columns)
-                if epimed_columns is None:
-                    epimed_columns = columns
-                else:
-                    available = set(columns)
-                    epimed_columns = [
-                        column
-                        for column in epimed_columns
-                        if column in available
-                    ]
-
-        if not cultura_columns:
-            raise ValueError(
-                "As planilhas de Cultura não têm colunas comuns para "
-                "selecionar. Confira os cabeçalhos de todas as abas."
+            columns = self._named_columns(df_epimed)
+            epimed_schemas.append(columns)
+            epimed_schema_sources.append(
+                (epimed_file, epimed_sheet, columns)
             )
+            if epimed_columns is None:
+                epimed_columns = columns
+            else:
+                available = set(columns)
+                epimed_columns = [
+                    column
+                    for column in epimed_columns
+                    if column in available
+                ]
+
+        if epimed_schema_sources:
+            reference_file, reference_sheet, reference_schema = (
+                epimed_schema_sources[0]
+            )
+            for epimed_file, epimed_sheet, columns in (
+                epimed_schema_sources[1:]
+            ):
+                if (
+                    len(columns) != len(reference_schema)
+                    or set(columns) != set(reference_schema)
+                ):
+                    source_name = epimed_file.name
+                    if epimed_sheet:
+                        source_name += f" / aba '{epimed_sheet}'"
+                    reference_name = reference_file.name
+                    if reference_sheet:
+                        reference_name += (
+                            f" / aba '{reference_sheet}'"
+                        )
+                    missing_columns = [
+                        column
+                        for column in reference_schema
+                        if column not in columns
+                    ]
+                    additional_columns = [
+                        column
+                        for column in columns
+                        if column not in reference_schema
+                    ]
+                    differences = []
+                    if missing_columns:
+                        differences.append(
+                            "ausentes: " + ", ".join(missing_columns)
+                        )
+                    if additional_columns:
+                        differences.append(
+                            "extras: " + ", ".join(additional_columns)
+                        )
+                    if len(columns) != len(reference_schema):
+                        differences.append(
+                            f"{len(columns)} colunas, esperado "
+                            f"{len(reference_schema)}"
+                        )
+                    raise ValueError(
+                        f"O arquivo da Base B '{source_name}' está fora do "
+                        f"padrão em relação a '{reference_name}': "
+                        f"{'; '.join(differences)}. Padronize os nomes e "
+                        "a quantidade de colunas antes de continuar."
+                    )
 
         if missing_epimed_references:
             missing_months = ", ".join(
                 dict.fromkeys(missing_epimed_references)
             )
             raise ValueError(
-                "Não encontrei arquivos ou abas Epimed selecionados para "
-                f"todos os meses da Cultura. Sem correspondência para: "
+                "Não encontrei arquivos ou abas da Base B selecionados para "
+                f"todos os períodos da Base A. Sem correspondência para: "
                 f"{missing_months}."
             )
 
         if not matched_epimed_sources:
             raise ValueError(
-                "Não encontrei arquivos ou abas Epimed correspondentes "
-                "aos meses das planilhas de Cultura."
+                "Não encontrei arquivos ou abas da Base B correspondentes "
+                "às planilhas da Base A."
             )
 
         if headerless_sources:
-            if len(epimed_schemas) < 2:
+            if not epimed_schemas:
                 raise ValueError(
-                    "Há um arquivo Epimed sem cabeçalho identificável, mas "
-                    "não existem pelo menos dois outros meses com o mesmo "
-                    "cabeçalho para validar uma inferência segura."
+                    "Há um arquivo da Base B sem cabeçalho identificável, mas "
+                    "não existe outro arquivo com cabeçalho para inferir "
+                    "os nomes das colunas."
                 )
 
             reference_schema = epimed_schemas[0]
@@ -416,8 +586,8 @@ class MergeService:
                 for schema in epimed_schemas[1:]
             ):
                 raise ValueError(
-                    "Há um arquivo Epimed sem cabeçalho identificável, e "
-                    "os cabeçalhos dos outros meses não têm a mesma ordem. "
+                    "Há um arquivo da Base B sem cabeçalho identificável, e "
+                    "os cabeçalhos dos outros arquivos não têm a mesma ordem. "
                     "Não é seguro inferir as colunas."
                 )
 
@@ -435,7 +605,7 @@ class MergeService:
                 )
                 if len(raw_df.columns) != len(reference_schema):
                     raise ValueError(
-                        f"O arquivo Epimed '{epimed_file.name}' parece "
+                        f"O arquivo da Base B '{epimed_file.name}' parece "
                         f"estar sem cabeçalho e possui "
                         f"{len(raw_df.columns)} colunas, enquanto os outros "
                         f"meses possuem {len(reference_schema)}. Não é "
@@ -458,7 +628,7 @@ class MergeService:
 
         if not epimed_columns:
             raise ValueError(
-                "Os arquivos ou abas Epimed correspondentes não têm uma "
+                "Os arquivos ou abas da Base B correspondentes não têm uma "
                 "coluna comum. Confira os cabeçalhos."
             )
 
@@ -480,17 +650,38 @@ class MergeService:
     def _create_key(
         self,
         df,
-        column_name
+        column_names: str | list[str]
     ):
-
-        df["CHAVE"] = (
-            df[column_name]
-            .apply(
-                self.normalizer.normalize
-            )
+        columns = (
+            [column_names]
+            if isinstance(column_names, str)
+            else column_names
         )
+        normalized_columns = [
+            df[column].apply(self.normalizer.normalize)
+            for column in columns
+        ]
+        if len(normalized_columns) == 1:
+            df["CHAVE"] = normalized_columns[0]
+        else:
+            df["CHAVE"] = [
+                self._serialize_key(values)
+                if all(values)
+                else ""
+                for values in zip(*normalized_columns)
+            ]
 
         return df
+
+    @staticmethod
+    def _serialize_key(values: tuple[str, ...]) -> str:
+        if len(values) == 1:
+            return values[0]
+        return json.dumps(
+            values,
+            ensure_ascii=False,
+            separators=(",", ":")
+        )
 
     def _extract_month(
         self,
@@ -532,7 +723,7 @@ class MergeService:
                     )
             except Exception as ex:
                 raise ValueError(
-                    f"Não foi possível ler o arquivo Epimed "
+                    f"Não foi possível ler o arquivo da Base B "
                     f"'{epimed_file.name}': {ex}"
                 ) from ex
 
@@ -590,6 +781,63 @@ class MergeService:
 
         return None, None
 
+    def _get_consolidated_epimed_source(
+        self,
+        cultura_references,
+        epimed_files: list[Path] | None
+    ):
+        if epimed_files is None:
+            return None
+
+        unique_files = {}
+        for epimed_file in epimed_files:
+            path = Path(epimed_file)
+            unique_files.setdefault(path.resolve(), path)
+        if len(unique_files) != 1:
+            return None
+
+        epimed_file = next(iter(unique_files.values()))
+        file_tokens = set(
+            re.findall(
+                r"[A-Z]+",
+                unidecode(epimed_file.stem).upper()
+            )
+        )
+        file_months = {
+            month
+            for month in self.MESES
+            if month in unidecode(epimed_file.stem).upper()
+            or file_tokens.intersection(
+                self.ABREVIACOES_MESES[month]
+            )
+        }
+        if len(file_months) == 1:
+            return None
+
+        sheet_names = [
+            sheet_name
+            for sheet_name in self._epimed_sheet_names(epimed_file)
+            if not self._is_export_sheet(sheet_name)
+        ]
+        if (
+            len(sheet_names) != 1
+            or self._extract_month(sheet_names[0]) is not None
+        ):
+            return None
+
+        has_unmatched_reference = any(
+            self._find_epimed_source(
+                epimed_file.parent,
+                reference_name,
+                [epimed_file]
+            )[0] is None
+            for reference_name in cultura_references
+        )
+        if not has_unmatched_reference:
+            return None
+
+        return epimed_file, sheet_names[0]
+
     def _find_epimed_file(
         self,
         xlsx_folder: Path,
@@ -625,6 +873,136 @@ class MergeService:
         existing_names.add(candidate.casefold())
         return candidate
 
+    def _find_linkage_candidates(
+        self,
+        prepared_abas: list[tuple[str, str, pd.DataFrame, pd.DataFrame | None]],
+        cultura_columns: list[str],
+        epimed_columns: list[str]
+    ) -> list[LinkageCandidate]:
+        candidates = []
+
+        def keyed_values(df, columns):
+            records = {}
+            source_values = [
+                df[column].tolist()
+                for column in columns
+            ]
+            for values in zip(*source_values):
+                normalized = tuple(
+                    self.normalizer.normalize(value)
+                    for value in values
+                )
+                if not all(normalized):
+                    continue
+                key = self._serialize_key(normalized)
+                records.setdefault(
+                    key,
+                    (
+                        normalized[0],
+                        str(values[0]).strip(),
+                        normalized[1:],
+                        tuple(
+                            str(value).strip()
+                            for value in values[1:]
+                        )
+                    )
+                )
+            return records
+
+        for group_index, (
+            _,
+            group_name,
+            df_cultura,
+            df_epimed
+        ) in enumerate(prepared_abas):
+            if df_epimed is None:
+                continue
+
+            cultura_records = keyed_values(
+                df_cultura,
+                cultura_columns
+            )
+            if not cultura_records:
+                continue
+
+            cultura_names_by_secondary = {}
+            for key, (
+                primary_key,
+                display_name,
+                secondary,
+                secondary_display
+            ) in (
+                cultura_records.items()
+            ):
+                cultura_names_by_secondary.setdefault(
+                    secondary,
+                    {}
+                ).setdefault(
+                    primary_key,
+                    (key, display_name, secondary_display)
+                )
+
+            epimed_records = keyed_values(
+                df_epimed,
+                epimed_columns
+            )
+            for epimed_key, (
+                primary_key,
+                epimed_name,
+                secondary,
+                secondary_display
+            ) in epimed_records.items():
+                if epimed_key in cultura_records:
+                    continue
+
+                cultura_names = cultura_names_by_secondary.get(
+                    secondary,
+                    {}
+                )
+                if not cultura_names:
+                    continue
+
+                matches = process.extract(
+                    primary_key,
+                    list(cultura_names),
+                    scorer=fuzz.token_sort_ratio,
+                    limit=self.LINKAGE_CANDIDATES_PER_PATIENT,
+                    score_cutoff=self.LINKAGE_MINIMUM_SCORE
+                )
+                candidates.extend(
+                    LinkageCandidate(
+                        group_index=group_index,
+                        group_name=group_name,
+                        epimed_key=epimed_key,
+                        cultura_key=cultura_names[cultura_key][0],
+                        epimed_name=epimed_name,
+                        cultura_name=cultura_names[cultura_key][1],
+                        score=float(score),
+                        additional_values=tuple(
+                            (
+                                cultura_column,
+                                cultura_value,
+                                epimed_column,
+                                epimed_value
+                            )
+                            for (
+                                cultura_column,
+                                cultura_value,
+                                epimed_column,
+                                epimed_value
+                            ) in zip(
+                                cultura_columns[1:],
+                                cultura_names[cultura_key][2],
+                                epimed_columns[1:],
+                                secondary_display
+                            )
+                        )
+                    )
+                    for cultura_key, score, _ in matches
+                )
+
+        return candidates
+
     def execute(
         self,
         cultura_folder: Path,
@@ -636,8 +1014,25 @@ class MergeService:
         epimed_column: str = "Paciente",
         epimed_files: list[Path] | None = None,
         progress_callback: Callable[[int], None] | None = None,
-        output_filename: str | None = None
-    ):
+        output_filename: str | None = None,
+        match_mode: str = "exact",
+        linkage_review_callback: (
+            Callable[
+                [list[LinkageCandidate]],
+                list[LinkageCandidate] | None
+            ]
+            | None
+        ) = None,
+        column_pairs: list[tuple[str, str]] | None = None
+    ) -> Path | None:
+        if match_mode not in {"exact", "linkage"}:
+            raise ValueError(
+                "O modo de cruzamento deve ser 'exact' ou 'linkage'."
+            )
+        if match_mode == "linkage" and linkage_review_callback is None:
+            raise ValueError(
+                "O modo Linkage requer a revisão manual dos candidatos."
+            )
 
         if cultura_files is not None:
             files = [Path(file) for file in cultura_files]
@@ -651,8 +1046,34 @@ class MergeService:
         )
         if not files:
             raise ValueError(
-                "Nenhum arquivo XLSX de Cultura foi informado."
+                "Nenhum arquivo XLSX da Base A foi informado."
             )
+
+        selected_column_pairs = (
+            column_pairs
+            if column_pairs is not None
+            else [(cultura_column, epimed_column)]
+        )
+        if not selected_column_pairs:
+            raise ValueError(
+                "Selecione ao menos um par de colunas para o cruzamento."
+            )
+        if any(
+            len(pair) != 2 or not pair[0] or not pair[1]
+            for pair in selected_column_pairs
+        ):
+            raise ValueError(
+                "Cada par de cruzamento deve conter uma coluna da Base A "
+                "e uma coluna da Base B."
+            )
+        selected_cultura_columns = [
+            pair[0]
+            for pair in selected_column_pairs
+        ]
+        selected_epimed_columns = [
+            pair[1]
+            for pair in selected_column_pairs
+        ]
 
         def culture_file_sort_key(file):
             month = self._extract_month(file.stem)
@@ -670,14 +1091,20 @@ class MergeService:
             abas = self._read_cultura_sheets(cultura_file)
 
             for sheet_name, df_hj in abas:
-                if cultura_column not in df_hj.columns:
+                missing_columns = [
+                    column
+                    for column in selected_cultura_columns
+                    if column not in df_hj.columns
+                ]
+                if missing_columns:
                     available_columns = ", ".join(
                         str(column)
                         for column in df_hj.columns
                     )
                     raise ValueError(
-                        f"A coluna selecionada '{cultura_column}' não foi "
-                        f"encontrada na planilha '{cultura_file.name}', "
+                        f"As colunas selecionadas da Base A "
+                        f"({', '.join(missing_columns)}) não foram "
+                        f"encontradas na planilha '{cultura_file.name}', "
                         f"aba '{sheet_name}'. Colunas disponíveis: "
                         f"{available_columns or 'nenhuma'}."
                     )
@@ -707,10 +1134,36 @@ class MergeService:
 
         if not cultura_abas:
             raise ValueError(
-                "Não encontrei abas processáveis nas planilhas de Cultura."
+                "Não encontrei abas processáveis nas planilhas da Base A."
             )
 
         self._epimed_sheet_cache.clear()
+        consolidated_epimed_source = (
+            self._get_consolidated_epimed_source(
+                [
+                    reference_name
+                    for reference_name, _, _ in cultura_abas
+                ],
+                epimed_files
+            )
+        )
+        if consolidated_epimed_source is not None:
+            combined_cultura = pd.concat(
+                [
+                    df_cultura
+                    for _, _, df_cultura in cultura_abas
+                ],
+                ignore_index=True,
+                sort=False
+            )
+            cultura_abas = [
+                (
+                    "GERAL",
+                    "CRUZAMENTO",
+                    combined_cultura
+                )
+            ]
+
         prepared_abas = []
         total_abas = len(cultura_abas)
         for aba_index, (
@@ -718,11 +1171,16 @@ class MergeService:
             output_sheet_name,
             df_hj
         ) in enumerate(cultura_abas, start=1):
-            epimed_file, epimed_sheet = self._find_epimed_source(
-                epimed_xlsx_folder,
-                reference_name,
-                epimed_files
-            )
+            if consolidated_epimed_source is not None:
+                epimed_file, epimed_sheet = (
+                    consolidated_epimed_source
+                )
+            else:
+                epimed_file, epimed_sheet = self._find_epimed_source(
+                    epimed_xlsx_folder,
+                    reference_name,
+                    epimed_files
+                )
 
             if epimed_file is None:
                 prepared_abas.append(
@@ -751,7 +1209,7 @@ class MergeService:
                 )
             except Exception as ex:
                 raise ValueError(
-                    f"Não foi possível ler os dados Epimed de "
+                    f"Não foi possível ler os dados da Base B "
                     f"'{epimed_file.name}': {ex}"
                 ) from ex
 
@@ -761,19 +1219,26 @@ class MergeService:
                 and self._header_looks_like_data(df_epi)
             ):
                 raise ValueError(
-                    f"O arquivo Epimed '{epimed_file.name}' parece estar "
+                    f"O arquivo da Base B '{epimed_file.name}' parece estar "
                     "sem cabeçalho. Execute novamente a identificação dos "
                     "campos antes de gerar a base."
                 )
-            if epimed_column not in df_epi.columns:
+            missing_columns = [
+                column
+                for column in selected_epimed_columns
+                if column not in df_epi.columns
+            ]
+            if missing_columns:
                 epimed_tab = (
                     f", aba '{epimed_sheet}'"
                     if epimed_sheet
                     else ""
                 )
                 raise ValueError(
-                    f"A coluna Epimed selecionada '{epimed_column}' não foi "
-                    f"encontrada no arquivo '{epimed_file.name}'{epimed_tab}."
+                    f"As colunas selecionadas da Base B "
+                    f"({', '.join(missing_columns)}) não foram "
+                    f"encontradas no arquivo '{epimed_file.name}'"
+                    f"{epimed_tab}."
                 )
 
             prepared_abas.append(
@@ -789,6 +1254,36 @@ class MergeService:
                     25 + round(30 * aba_index / total_abas)
                 )
 
+        approved_linkage = {}
+        if match_mode == "linkage":
+            candidates = self._find_linkage_candidates(
+                prepared_abas,
+                selected_cultura_columns,
+                selected_epimed_columns
+            )
+            approved_candidates = linkage_review_callback(candidates)
+            if approved_candidates is None:
+                return None
+
+            candidate_set = set(candidates)
+            for candidate in approved_candidates:
+                if candidate not in candidate_set:
+                    raise ValueError(
+                        "A revisão retornou um candidato que não foi "
+                        "apresentado para aprovação."
+                    )
+
+                linkage_key = (
+                    candidate.group_index,
+                    candidate.epimed_key
+                )
+                if linkage_key in approved_linkage:
+                    raise ValueError(
+                        "Só é permitido aprovar uma sugestão por paciente "
+                        "da Base B."
+                    )
+                approved_linkage[linkage_key] = candidate.cultura_key
+
         if progress_callback is not None:
             progress_callback(55)
 
@@ -802,7 +1297,7 @@ class MergeService:
 
         used_sheet_names = {
             "log",
-            "pacientes_nao_encontrados"
+            "registros_nao_encontrados"
         }
         quantidade_abas = 0
 
@@ -841,16 +1336,26 @@ class MergeService:
                 df_hj = (
                     self._create_key(
                         df_hj,
-                        cultura_column
+                        selected_cultura_columns
                     )
                 )
 
                 df_epi = (
                     self._create_key(
                         df_epi,
-                        epimed_column
+                        selected_epimed_columns
                     )
                 )
+                epimed_linkage = {
+                    epimed_key: cultura_key
+                    for (group_index, epimed_key), cultura_key
+                    in approved_linkage.items()
+                    if group_index == aba_index - 1
+                }
+                if epimed_linkage:
+                    df_epi["CHAVE"] = df_epi["CHAVE"].replace(
+                        epimed_linkage
+                    )
 
                 match_column = "__CULTURA_MATCH__"
                 while (
@@ -859,7 +1364,7 @@ class MergeService:
                 ):
                     match_column += "_"
 
-                df_hj[match_column] = df_hj[cultura_column].notna()
+                df_hj[match_column] = df_hj["CHAVE"].ne("")
 
                 df_hj = df_hj[
                     df_hj["CHAVE"] != ""
@@ -880,8 +1385,13 @@ class MergeService:
                     )
                 )
 
-                nao_encontrados = resultado[
-                    ~resultado[match_column].fillna(False)
+                matched_mask = (
+                    resultado[match_column]
+                    .astype("boolean")
+                    .fillna(False)
+                )
+                nao_encontrados = resultado.loc[
+                    ~matched_mask
                 ].copy()
 
                 nao_encontrados[
@@ -898,13 +1408,7 @@ class MergeService:
                         nao_encontrados
                     )
 
-                encontrados = (
-                    resultado[
-                        match_column
-                    ]
-                    .fillna(False)
-                    .sum()
-                )
+                encontrados = int(matched_mask.sum())
 
                 self.logs.append(
 
@@ -978,7 +1482,7 @@ class MergeService:
             data.append(
                 {
                     "Mes": item.mes,
-                    "Total Epimed": item.total_epimed,
+                    "Total Base B": item.total_epimed,
                     "Encontrados": item.encontrados,
                     "Nao Encontrados": item.nao_encontrados
                 }
@@ -1007,6 +1511,6 @@ class MergeService:
 
         df.to_excel(
             writer,
-            sheet_name="PACIENTES_NAO_ENCONTRADOS",
+            sheet_name="REGISTROS_NAO_ENCONTRADOS",
             index=False
         )
